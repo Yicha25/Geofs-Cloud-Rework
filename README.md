@@ -49,8 +49,6 @@ Settings are saved in the browser's local storage.
 
 - **Panel says “Waiting for GeoFS Cesium scene…”**: wait briefly after loading GeoFS. If it persists, refresh the page and check that the userscript manager enabled the script for the current site.
 - **Low frame rate**: lower **Ray samples** and, if needed, reduce browser resolution.
-
-
-I'm lazy to write readme.md, sooooo yea this readme.md is by AI
 - **No live weather influence**: the script falls back to the panel's **Coverage** setting when it cannot access GeoFS's cloud coverage texture.
 
+I'm lazy to write readme.md, sooooo yea this readme.md is by AI
