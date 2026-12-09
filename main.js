@@ -1,6 +1,7 @@
 // ==UserScript==
-// @name         GeoFS Cloud Rework
-// @version      1.0
+// @name         GeoFS Raymarched Clouds(Geofs Cloud Rework)
+// @version      1.2.0
+// @description  World-space volumetric cloud raymarch for GeoFS.
 // @match        https://www.geo-fs.com/*
 // @match        https://geo-fs.com/*
 // @run-at       document-idle
@@ -10,7 +11,10 @@
 (function () {
     "use strict";
 
-    const STORAGE_KEY = "geofs-raymarched-clouds-settings-v2";
+    const STORAGE_KEY = "geofs-raymarched-clouds-settings-v5";
+    const LEGACY_STORAGE_KEY = "geofs-raymarched-clouds-settings-v4";
+    const OLDER_STORAGE_KEY = "geofs-raymarched-clouds-settings-v3";
+    const OLDEST_STORAGE_KEY = "geofs-raymarched-clouds-settings-v2";
     const STAGE_NAME = "geofs-raymarched-clouds-world-raymarch";
     const DEFAULTS = {
         enabled: true,
@@ -19,7 +23,7 @@
         baseAltitude: 1800,
         layerThickness: 6500,
         quality: 32,
-        rainIntensity: 0.35,
+        rainIntensity: 0,
         cloudType: "mixed"
     };
 
@@ -75,6 +79,30 @@
                 amplitude *= 0.5;
             }
             return value * 0.857142857;
+        }
+
+        float worley3(vec3 p) {
+            vec3 cell = floor(p);
+            vec3 local = fract(p);
+            float nearestDistance = 1.0e6;
+            for (int z = -1; z <= 1; ++z) {
+                for (int y = -1; y <= 1; ++y) {
+                    for (int x = -1; x <= 1; ++x) {
+                        vec3 neighbor = vec3(float(x), float(y), float(z));
+                        vec3 featureCell = cell + neighbor;
+                        float featureSeed = hash31(
+                            featureCell + vec3(17.1, 3.7, 9.2)
+                        );
+                        vec3 feature = fract(
+                            featureSeed * vec3(1.0, 1.2154, 1.3719)
+                            + vec3(0.17, 0.43, 0.71)
+                        );
+                        vec3 delta = neighbor + feature - local;
+                        nearestDistance = min(nearestDistance, dot(delta, delta));
+                    }
+                }
+            }
+            return sqrt(nearestDistance);
         }
 
         float ellipsoidHeight(vec3 worldPosition) {
@@ -160,23 +188,39 @@
                         && plumeHeight > 0.0
                         && plumeHeight < 1.0) {
                         float seedEastPosition = mod(
-                            (cell.x + mix(0.42, 0.58, seedEast)) * cellSpacingEast,
+                            (cell.x + mix(0.2, 0.8, seedEast)) * cellSpacingEast,
                             circumference
                         );
                         float seedNorthPosition = (cell.y
-                            + mix(0.42, 0.58, seedNorth)) * thermalSpacing;
+                            + mix(0.2, 0.8, seedNorth)) * thermalSpacing;
+                        float riseTime = heightAboveBase
+                            / max(mix(4.5, 8.0, seedEnergy), 1.0);
+                        vec2 plumeShear = u_wind.xy * riseTime * 0.22
+                                        * plumeHeight;
+                        float eddyPhase = dot(wrappedCell, vec2(0.73, 1.17))
+                                        + u_time * 0.025;
+                        vec2 plumeEddy = vec2(
+                            sin(eddyPhase + plumeHeight * 4.2),
+                            cos(eddyPhase * 0.83 - plumeHeight * 3.6)
+                        ) * thermalSpacing * 0.035 * plumeHeight;
                         float eastDistance = mod(
-                            eastPosition - seedEastPosition + circumference * 0.5,
+                            eastPosition - seedEastPosition - plumeShear.x
+                                - plumeEddy.x + circumference * 0.5,
                             circumference
                         ) - circumference * 0.5;
-                        float northDistance = northPosition - seedNorthPosition;
+                        float northDistance = northPosition - seedNorthPosition
+                                            - plumeShear.y - plumeEddy.y;
                         float radialDistance = length(vec2(eastDistance, northDistance));
                         float plumeRadius = thermalSpacing
                             * mix(0.22, 0.43, smoothstep(0.04, 0.82, plumeHeight))
                             * (1.0 + (edgeTurbulence - 0.5) * 0.2);
-                        float radialDensity = exp(
-                            -pow(radialDistance / max(plumeRadius, 1.0), 2.0) * 1.7
+                        float billowNoise = noise3(
+                            worldPosition * 0.0011
+                            + vec3(seedEast * 9.0, seedNorth * 9.0, plumeHeight * 3.0)
                         );
+                        float radialShape = radialDistance / max(plumeRadius, 1.0)
+                                          + (billowNoise - 0.5) * 0.22;
+                        float radialDensity = 1.0 - smoothstep(0.48, 1.18, radialShape);
                         float condensation = smoothstep(0.015, 0.16, plumeHeight)
                             * (1.0 - smoothstep(0.78, 1.0, plumeHeight))
                             * relativeHumidity;
@@ -237,6 +281,17 @@
                          + (regionalWeather - 0.5) * vec3(4.0, -3.0, 2.0);
             float shape = fbm(warpedP * 0.18);
             float detail = noise3(warpedP * 0.68);
+            float fineDetail = 0.0;
+            float cellularBillows = 0.0;
+            if (u_type < 0.5 || u_type >= 3.5) {
+                if (u_type >= 3.5) {
+                    fineDetail = noise3(warpedP * 1.45);
+                }
+                float cellDistance = worley3(
+                    warpedP * vec3(0.44, 0.44, 0.27)
+                );
+                cellularBillows = 1.0 - smoothstep(0.15, 0.8, cellDistance);
+            }
             float family = 0.5;
             if (u_type < 0.5) {
                 family = noise3(p * 0.05);
@@ -272,6 +327,7 @@
                 float fairWeather = cumulusProfile * smoothstep(0.22, 0.58, family);
                 float convection = stormProfile * smoothstep(0.76, 0.94, family);
                 profile = max(lowCloud, max(fairWeather, convection));
+                cloudShape += (cellularBillows - 0.5) * 0.12;
             } else if (u_type < 1.5) {
                 profile = cumulusProfile;
                 cloudShape = shape * 0.68 + weather * 0.32;
@@ -284,7 +340,8 @@
                 cloudShape = weather * 0.25 + fiber * 0.75;
             } else if (u_type < 4.5) {
                 profile = stormProfile;
-                cloudShape = weather * 0.58 + shape * 0.42;
+                cloudShape = weather * 0.52 + shape * 0.40
+                           + (cellularBillows - 0.5) * 0.16;
             } else {
                 profile = toweringProfile;
                 float broadBillows = 1.0 - abs(
@@ -296,7 +353,8 @@
                 cloudShape = shape * 0.9
                            + (regionalWeather - 0.5) * 0.62
                            + (broadBillows - 0.5) * 0.22
-                           + (smallBillows - 0.5) * 0.08;
+                           + (smallBillows - 0.5) * 0.08
+                           + (cellularBillows - 0.5) * 0.14;
                 formationErosion = (1.0 - smallBillows) * 0.02;
                 formationThresholdOffset = -0.08;
                 erosionScale = 0.55;
@@ -308,10 +366,23 @@
             float body = smoothstep(threshold, threshold + 0.24, cloudShape);
             float topErosion = smoothstep(0.25, 0.95, profileHeight);
             float erosion = detail * mix(0.035, 0.16, topErosion) * erosionScale
+                          + fineDetail * mix(0.01, 0.055, topErosion)
                           + formationErosion;
             return clamp((body - erosion) * profile * boundaryFade * u_density * 1.6,
                          0.0,
                          1.0);
+        }
+
+        float cloudLightTransmittance(vec3 worldPosition, vec3 sunDirection) {
+            const float lightStepLength = 1300.0;
+            float opticalDepth = 0.0;
+            for (int i = 0; i < 2; ++i) {
+                vec3 lightPosition = worldPosition + sunDirection
+                    * (250.0 + (float(i) + 0.5) * lightStepLength);
+                opticalDepth += cloudDensityAt(lightPosition)
+                              * lightStepLength * 0.00055;
+            }
+            return exp(-opticalDepth);
         }
 
         float phaseHenyeyGreenstein(float cosineAngle, float g) {
@@ -385,11 +456,16 @@
                         sunDirection,
                         cloudTop
                     );
-                    float shadowStart = surfaceHeight > cloudBottom
-                        ? 0.0
-                        : max(innerHit.y, 0.0);
-                    float shadowEnd = outerHit.y;
-                    if (shadowEnd > shadowStart) {
+                    float shadowStart;
+                    float shadowEnd;
+                    if (surfaceHeight < cloudBottom - 1.0) {
+                        shadowStart = max(outerHit.x, 0.0);
+                        shadowEnd = innerHit.x;
+                    } else {
+                        shadowStart = 0.0;
+                        shadowEnd = outerHit.y;
+                    }
+                    if (outerHit.y > 0.0 && shadowEnd > shadowStart) {
                         float shadowStep = (shadowEnd - shadowStart) / 4.0;
                         float cloudOpticalDepth = 0.0;
                         for (int i = 0; i < 4; ++i) {
@@ -417,11 +493,11 @@
                 rainEnd = min(rainEnd, min(maxDistance, 45000.0));
 
                 if (rainEnd > rainStart) {
-                    float rainStep = (rainEnd - rainStart) / 32.0;
+                    float rainStep = (rainEnd - rainStart) / 16.0;
                     float rainTransmittance = 1.0;
                     vec3 rainInScattering = vec3(0.0);
                     vec3 rainSunDirection = normalize(czm_sunPositionWC);
-                    for (int i = 0; i < 32; ++i) {
+                    for (int i = 0; i < 16; ++i) {
                         vec3 rainPosition = rayOrigin + rayDirection
                             * (rainStart + (float(i) + 0.5) * rainStep);
                         float rainHeight = ellipsoidHeight(rainPosition);
@@ -478,8 +554,11 @@
             }
 
             float stepLength = (endDistance - startDistance) / u_steps;
-            float jitter = fract(sin(dot(gl_FragCoord.xy, vec2(12.9898, 78.233)))
-                               * 43758.5453);
+            float jitter = fract(
+                52.9829189 * fract(
+                    dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))
+                )
+            );
             float transmittance = 1.0;
             vec3 inScattering = vec3(0.0);
 
@@ -490,31 +569,61 @@
                 float density = cloudDensityAt(samplePosition);
                 if (density < 0.001) continue;
 
-                float shadowDensity = cloudDensityAt(samplePosition + sunDirection * 1200.0);
-                if (u_type >= 5.5) {
-                    float farShadowDensity = cloudDensityAt(
-                        samplePosition + sunDirection * 3000.0
-                    );
-                    shadowDensity = shadowDensity * 0.65 + farShadowDensity * 0.55;
-                }
-                float lightTransmittance = exp(-(density * 0.35 + shadowDensity));
+                float lightTransmittance = cloudLightTransmittance(
+                    samplePosition,
+                    sunDirection
+                );
                 float cosineAngle = dot(rayDirection, sunDirection);
                 float phase = phaseHenyeyGreenstein(cosineAngle, 0.72);
-                float sampleTransmittance = exp(-density * stepLength * 0.00055);
-                float sampleOpacity = 1.0 - sampleTransmittance;
+                float localTransmittance = exp(-density * stepLength * 0.00055);
+                float aerialPerspective = 1.0
+                    - exp(-distanceAlongRay / 260000.0);
+                float sampleOpacity = (1.0 - localTransmittance)
+                    * (1.0 - aerialPerspective * 0.4);
+                float sampleTransmittance = 1.0 - sampleOpacity;
+                float cloudVerticalExtent = mix(1.08, 2.08, convectiveLayer);
                 float altitudeRatio = clamp(
-                    (ellipsoidHeight(samplePosition) - u_cloudBase) / max(u_cloudThickness, 1.0),
+                    (ellipsoidHeight(samplePosition) - u_cloudBase)
+                        / max(u_cloudThickness * cloudVerticalExtent, 1.0),
                     0.0,
                     1.0
                 );
-                vec3 ambient = mix(vec3(0.50), vec3(0.70), altitudeRatio);
-                vec3 photoAmbient = mix(vec3(0.24, 0.32, 0.46),
-                                        vec3(0.56, 0.67, 0.82),
+                float localSunElevation = max(
+                    dot(normalize(samplePosition), sunDirection),
+                    0.0
+                );
+                vec3 ambient = mix(vec3(0.18, 0.23, 0.34),
+                                   vec3(0.46, 0.55, 0.68),
+                                   altitudeRatio * 0.45 + lightTransmittance * 0.55);
+                vec3 photoAmbient = mix(vec3(0.16, 0.23, 0.38),
+                                        vec3(0.62, 0.71, 0.82),
                                         altitudeRatio);
                 ambient = mix(ambient, photoAmbient, step(5.5, u_type));
-                vec3 directLight = czm_lightColor * lightTransmittance
-                                 * (0.16 + phase * 0.65 + step(5.5, u_type) * 0.28);
-                vec3 source = ambient + directLight;
+                float cloudCore = smoothstep(0.08, 0.75, density);
+                ambient *= 1.0 - cloudCore * (1.0 - lightTransmittance) * 0.3;
+                vec3 sunTint = mix(vec3(1.0, 0.58, 0.34),
+                                   vec3(1.0, 0.96, 0.9),
+                                   smoothstep(0.02, 0.42, localSunElevation));
+                vec3 sunColor = czm_lightColor * sunTint;
+                float thinEdge = 1.0 - smoothstep(0.07, 0.45, density);
+                float silverLining = thinEdge
+                    * pow(max(cosineAngle, 0.0), 2.0)
+                    * lightTransmittance * 0.18;
+                vec3 directLight = sunColor
+                    * (lightTransmittance * (0.12 + phase * 0.82) + silverLining);
+                vec3 multipleScatter = vec3(0.14, 0.18, 0.27)
+                    * (1.0 - lightTransmittance) * 0.45;
+                vec3 source = ambient + directLight + multipleScatter;
+                vec3 atmosphericAirlight = mix(
+                    vec3(0.42, 0.49, 0.59),
+                    vec3(0.74, 0.63, 0.57),
+                    1.0 - smoothstep(0.02, 0.42, localSunElevation)
+                );
+                source = mix(
+                    source,
+                    atmosphericAirlight,
+                    aerialPerspective * 0.35
+                );
 
                 inScattering += transmittance * source * sampleOpacity;
                 transmittance *= sampleTransmittance;
@@ -528,8 +637,18 @@
 
     function loadSettings() {
         try {
-            const saved = JSON.parse(localStorage.getItem(STORAGE_KEY) || "{}");
+            const currentSettings = localStorage.getItem(STORAGE_KEY);
+            const legacySettings = currentSettings === null
+                ? (localStorage.getItem(LEGACY_STORAGE_KEY)
+                    || localStorage.getItem(OLDER_STORAGE_KEY)
+                    || localStorage.getItem(OLDEST_STORAGE_KEY))
+                : null;
+            const saved = JSON.parse(currentSettings || legacySettings || "{}");
             const loaded = { ...DEFAULTS, ...saved };
+            if (currentSettings === null && legacySettings !== null) {
+                loaded.quality = DEFAULTS.quality;
+                loaded.rainIntensity = DEFAULTS.rainIntensity;
+            }
             if (![16, 32, 48, 64].includes(Number(loaded.quality))) {
                 loaded.quality = DEFAULTS.quality;
             }
@@ -834,7 +953,8 @@
         qualityLabel.textContent = "Ray samples ";
         const quality = document.createElement("select");
         Object.assign(quality.style, { marginLeft: "6px", color: "#102030" });
-        [[16, "Fast"], [32, "Balanced"], [48, "Detailed"], [64, "Ultra"]].forEach(([value, name]) => {
+        [[16, "Fast"], [32, "Balanced"], [48, "Detailed"], [64, "High"]]
+            .forEach(([value, name]) => {
             const option = document.createElement("option");
             option.value = String(value);
             option.textContent = name;
